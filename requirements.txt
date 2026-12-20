@@ -1,8 +1,10 @@
 streamlit>=1.40
 gradio_client>=1.5
 trimesh>=4.0
-opencv-python-headless>=4.8
 numpy
 pillow
+# Detección de cuerpo (brazos, piernas, torso). Necesita Python 3.9–3.12.
+mediapipe==0.10.21
+protobuf>=4.25.3,<5
 # Opcional: quitar fondo en el motor local (descarga un modelo de ~170 MB la primera vez)
 # rembg[cpu]
