@@ -82,7 +82,8 @@ def show_model(glb: bytes, height: int = 560):
 
 # ---------------------------------------------------------------- motor IA (Hunyuan3D en Hugging Face)
 def run_hunyuan(space: str, token: str | None, image_path: str | None, mv_paths: dict,
-                textured: bool, steps: int, seed: int, octree: int, rembg: bool) -> str:
+                textured: bool, steps: int, seed: int, octree: int, rembg: bool):
+    """Devuelve (ruta_del_modelo, tiene_textura)."""
     from gradio_client import Client, handle_file
 
     # gradio_client >= 1.0 usa "token"; versiones antiguas usaban "hf_token"
@@ -93,9 +94,9 @@ def run_hunyuan(space: str, token: str | None, image_path: str | None, mv_paths:
     api = client.view_api(return_format="dict", print_info=False)
     endpoints = api.get("named_endpoints", {})
 
-    wanted = ["/generation_all", "/shape_generation"] if textured else ["/shape_generation", "/generation_all"]
-    api_name = next((e for e in wanted if e in endpoints), None)
-    if api_name is None:
+    wanted = ["/generation_all", "/shape_generation"] if textured else ["/shape_generation"]
+    wanted = [e for e in wanted if e in endpoints]
+    if not wanted:
         raise RuntimeError(f"El Space no expone las funciones esperadas. Encontradas: {list(endpoints)}")
 
     values = {
@@ -112,21 +113,72 @@ def run_hunyuan(space: str, token: str | None, image_path: str | None, mv_paths:
     for key, _ in MV_SLOTS:
         values[key] = handle_file(mv_paths[key]) if mv_paths.get(key) else None
 
-    # Rellena por nombre de parámetro para tolerar cambios de versión del Space
-    kwargs = {}
-    for p in endpoints[api_name]["parameters"]:
-        name = p.get("parameter_name")
-        if name in values:
-            kwargs[name] = values[name]
-        elif p.get("parameter_has_default"):
-            kwargs[name] = p.get("parameter_default")
+    last_error = None
+    for api_name in wanted:
+        # Rellena por nombre de parámetro para tolerar cambios de versión del Space
+        kwargs = {}
+        for p in endpoints[api_name]["parameters"]:
+            name = p.get("parameter_name")
+            if name in values:
+                kwargs[name] = values[name]
+            elif p.get("parameter_has_default"):
+                kwargs[name] = p.get("parameter_default")
+        try:
+            result = client.predict(**kwargs, api_name=api_name)
+        except Exception as e:  # p. ej. el Space tiene la textura desactivada (texgen_worker)
+            last_error = e
+            continue
+        files = find_model_files(result)
+        if not files:
+            last_error = RuntimeError("El Space respondió, pero sin archivo 3D.")
+            continue
+        textured_files = [f for f in files if "textured" in os.path.basename(f).lower()]
+        return (textured_files or files)[-1], bool(textured_files)
+    raise last_error
 
-    result = client.predict(**kwargs, api_name=api_name)
-    files = find_model_files(result)
-    if not files:
-        raise RuntimeError("El Space respondió, pero sin archivo 3D.")
-    textured_files = [f for f in files if "textured" in os.path.basename(f).lower()]
-    return (textured_files or files)[-1]
+
+# ---------------------------------------------------------------- pintar la forma con la foto
+AXES = {  # dirección hacia la cámara frontal: (eje horizontal, signo, eje de profundidad, signo)
+    "Frente = +Z": (0, 1, 2, 1),
+    "Frente = -Z": (0, -1, 2, -1),
+    "Frente = +X": (2, -1, 0, 1),
+    "Frente = -X": (2, 1, 0, -1),
+}
+
+
+def _sample(img: Image.Image, sx, sy):
+    try:
+        rgb, m = silhouette(img)
+        x0, y0, x1, y1 = bbox(m)
+    except Exception:
+        rgb = np.array(img.convert("RGB"))
+        y0, x0, (y1, x1) = 0, 0, rgb.shape[:2]
+    px = np.clip(x0 + sx * (x1 - x0 - 1), 0, rgb.shape[1] - 1).astype(int)
+    py = np.clip(y0 + sy * (y1 - y0 - 1), 0, rgb.shape[0] - 1).astype(int)
+    return rgb[py, px]
+
+
+def paint_mesh(glb: bytes, front: Image.Image, back: Image.Image | None, axis: str) -> bytes:
+    """Proyecta la foto de frente (y la de espalda si hay) sobre una malla sin color."""
+    import trimesh
+    mesh = trimesh.load(io.BytesIO(glb), file_type="glb", force="mesh", process=False)
+    V, N = mesh.vertices, mesh.vertex_normals
+    h, hs, d, ds = AXES[axis]
+    x = V[:, h] * hs
+    y = V[:, 1]
+    sx = (x - x.min()) / max(np.ptp(x), 1e-9)
+    sy = 1 - (y - y.min()) / max(np.ptp(y), 1e-9)
+    facing = N[:, d] * ds
+    col_f = _sample(front, sx, sy).astype(np.float32)
+    if back is not None:
+        col_b = _sample(back, 1 - sx, sy).astype(np.float32)   # la espalda se ve espejada
+    else:
+        col_b = col_f * 0.8
+    w = np.clip((facing + 0.25) / 0.5, 0, 1)[:, None]          # mezcla suave en los costados
+    col = (col_f * w + col_b * (1 - w)).astype(np.uint8)
+    rgba = np.concatenate([col, np.full((len(col), 1), 255, np.uint8)], 1)
+    mesh.visual = trimesh.visual.ColorVisuals(mesh, vertex_colors=rgba)
+    return mesh.export(file_type="glb")
 
 
 # ---------------------------------------------------------------- motor local (inflado de silueta)
@@ -270,14 +322,26 @@ else:
 
 ready = ("mv_image_front" in images) if multiview else ("image" in images)
 if st.button("✨ Generar 3D", type="primary", disabled=not ready, use_container_width=True):
+    st.session_state.pop("raw", None)
     try:
         if SPACES[engine]:
             with st.status("Generando con Hunyuan3D… (puede tardar 1–4 min y hacer fila)", expanded=True) as s:
                 st.write("Conectando al Space…")
                 mv_paths = {k: save_temp(v) for k, v in images.items() if k.startswith("mv_")}
                 img_path = save_temp(images["image"]) if "image" in images else None
-                path = run_hunyuan(space, token, img_path, mv_paths, textured, steps, int(seed), octree, rembg_remote)
-                st.session_state.glb = to_glb_bytes(path)
+                path, has_tex = run_hunyuan(space, token, img_path, mv_paths, textured, steps,
+                                            int(seed), octree, rembg_remote)
+                glb = to_glb_bytes(path)
+                if has_tex:
+                    st.session_state.glb = glb
+                else:
+                    # forma sin color: se guarda para pintarla con la foto
+                    st.session_state.raw = glb
+                    st.session_state.paint_front = images.get("image") or images.get("mv_image_front")
+                    st.session_state.paint_back = images.get("mv_image_back")
+                    st.session_state.glb = glb
+                    if textured:
+                        st.write("El Space no tiene la textura activada: generé la forma y la pinto con tu foto.")
                 s.update(label="¡Listo!", state="complete")
         else:
             with st.spinner("Inflando silueta…"):
@@ -288,14 +352,33 @@ if st.button("✨ Generar 3D", type="primary", disabled=not ready, use_container
                     back = remove_bg(back) if back is not None else None
                 st.session_state.glb = inflate_local(front, back, depth)
     except Exception as e:
-        msg = str(e)
-        st.error(f"No se pudo generar: {msg}")
+        st.error(f"No se pudo generar: {e}")
         if SPACES[engine]:
             st.info("Causas típicas: se acabó la cuota gratis de GPU (agrega un token o espera), "
                     "el Space está dormido o cambió de nombre. Mientras, prueba el motor 'Inflado local'.")
 
 if "glb" in st.session_state:
     st.subheader("Resultado")
+    if "raw" in st.session_state:
+        c1, c2 = st.columns(2)
+        with c1:
+            paint = st.toggle("Pintar con la foto (experimental)", value=True)
+        with c2:
+            axis = st.selectbox("Si la foto queda de lado o al revés, cambia esto:", list(AXES), index=0,
+                                disabled=not paint)
+        if paint:
+            key = (axis, id(st.session_state.raw))
+            if st.session_state.get("paint_key") != key:
+                try:
+                    st.session_state.glb = paint_mesh(st.session_state.raw, st.session_state.paint_front,
+                                                      st.session_state.paint_back, axis)
+                except Exception as e:
+                    st.warning(f"No pude pintar la malla: {e}")
+                    st.session_state.glb = st.session_state.raw
+                st.session_state.paint_key = key
+        else:
+            st.session_state.glb = st.session_state.raw
+            st.session_state.paint_key = None
     show_model(st.session_state.glb)
     st.download_button("⬇️ Descargar modelo .glb", st.session_state.glb, file_name="modelo_3d.glb",
                        mime="model/gltf-binary", use_container_width=True)
