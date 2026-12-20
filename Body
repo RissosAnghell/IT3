@@ -1,0 +1,191 @@
+"""
+Volumen del cuerpo por partes a partir de la pose (MediaPipe).
+Brazos y piernas = cilindros, torso = sección elíptica, cabeza = esfera,
+cadera/glúteos con volumen extra atrás. Todo unido con un "máximo suave".
+"""
+import cv2
+import numpy as np
+
+# índices de MediaPipe Pose
+NOSE, LSH, RSH, LEL, REL, LWR, RWR, LHIP, RHIP, LKN, RKN, LAN, RAN = 0, 11, 12, 13, 14, 15, 16, 23, 24, 25, 26, 27, 28
+
+
+MODEL_URL = ("https://storage.googleapis.com/mediapipe-models/pose_landmarker/"
+             "pose_landmarker_full/float16/latest/pose_landmarker_full.task")
+
+
+def _detect_legacy(rgb):
+    """MediaPipe <= 0.10.21 (Python <= 3.12): el modelo viene incluido."""
+    import mediapipe as mp
+    with mp.solutions.pose.Pose(static_image_mode=True, model_complexity=1) as pose:
+        r = pose.process(rgb)
+    if not r.pose_landmarks:
+        return None
+    return [(l.x, l.y, l.visibility) for l in r.pose_landmarks.landmark]
+
+
+def _model_path():
+    import os
+    import tempfile
+    import urllib.request
+    path = os.path.join(tempfile.gettempdir(), "pose_landmarker_full.task")
+    if not os.path.exists(path) or os.path.getsize(path) < 1_000_000:
+        urllib.request.urlretrieve(MODEL_URL, path + ".part")
+        os.replace(path + ".part", path)
+    return path
+
+
+def _detect_tasks(rgb):
+    """MediaPipe nuevo (Python 3.13+): descarga el modelo oficial una vez (~9 MB)."""
+    import mediapipe as mp
+    from mediapipe.tasks import python as mpt
+    from mediapipe.tasks.python import vision
+    opts = vision.PoseLandmarkerOptions(base_options=mpt.BaseOptions(model_asset_path=_model_path()),
+                                        running_mode=vision.RunningMode.IMAGE)
+    with vision.PoseLandmarker.create_from_options(opts) as lm:
+        r = lm.detect(mp.Image(image_format=mp.ImageFormat.SRGB, data=rgb))
+    if not r.pose_landmarks:
+        return None
+    return [(l.x, l.y, l.visibility if l.visibility is not None else 1.0) for l in r.pose_landmarks[0]]
+
+
+def detect_pose(rgb: np.ndarray):
+    """Devuelve un array (33, 3) con x, y en píxeles y visibilidad, o None."""
+    rgb = np.ascontiguousarray(rgb[..., :3])
+    pts = None
+    for fn in (_detect_legacy, _detect_tasks):
+        try:
+            pts = fn(rgb)
+        except Exception:
+            pts = None
+        if pts:
+            break
+    if not pts:
+        return None
+    h, w = rgb.shape[:2]
+    return np.array([[x * w, y * h, v] for x, y, v in pts], dtype=np.float32)
+
+
+def _seg_dist(X, Y, a, b):
+    ab = b - a
+    t = np.clip(((X - a[0]) * ab[0] + (Y - a[1]) * ab[1]) / max(ab @ ab, 1e-6), 0, 1)
+    return np.hypot(X - (a[0] + t * ab[0]), Y - (a[1] + t * ab[1]))
+
+
+def _radius(dt, a, b, lo, hi):
+    pts = np.linspace(a, b, 24)[3:-3]
+    h, w = dt.shape
+    xs = np.clip(pts[:, 0].astype(int), 0, w - 1)
+    ys = np.clip(pts[:, 1].astype(int), 0, h - 1)
+    vals = dt[ys, xs]
+    vals = vals[vals > 0]
+    r = np.percentile(vals, 40) if len(vals) else lo
+    return float(np.clip(r, lo, hi))
+
+
+def _softmax(layers, k):
+    m = np.max(layers, 0)
+    return m + np.log(np.sum(np.exp(k * (layers - m)), 0)) / k
+
+
+def body_depth(mask: np.ndarray, P: np.ndarray, back_curve: float = 1.0):
+    """mask: silueta 0/1. P: landmarks (33,3). Devuelve (z_frente, z_espalda) en píxeles."""
+    h, w = mask.shape
+    Y, X = np.mgrid[0:h, 0:w].astype(np.float32)
+    dt = cv2.distanceTransform(mask.astype(np.uint8), cv2.DIST_L2, 5)
+    p = {i: P[i, :2].astype(np.float32) for i in range(len(P))}
+
+    sh_mid, hip_mid = (p[LSH] + p[RSH]) / 2, (p[LHIP] + p[RHIP]) / 2
+    sh_w = np.linalg.norm(p[LSH] - p[RSH])
+    torso_len = max(np.linalg.norm(hip_mid - sh_mid), 1.0)
+    unit = sh_w  # escala del cuerpo
+
+    layers_f, layers_b = [], []
+
+    # --- extremidades: cilindros
+    limbs = [(LSH, LEL, 0.10, 0.22), (RSH, REL, 0.10, 0.22), (LEL, LWR, 0.07, 0.18), (REL, RWR, 0.07, 0.18),
+             (LHIP, LKN, 0.16, 0.36), (RHIP, RKN, 0.16, 0.36), (LKN, LAN, 0.11, 0.36), (RKN, RAN, 0.11, 0.36)]
+    for a, b, lo, hi in limbs:
+        A, B = p[a], p[b]
+        r = _radius(dt, A, B, lo * unit, hi * unit)
+        d = _seg_dist(X, Y, A, B)
+        z = np.sqrt(np.maximum(r * r - d * d, 0))
+        layers_f.append(z)
+        layers_b.append(z)
+
+    # --- torso: sección elíptica fila por fila (de los hombros a la entrepierna), perfil suavizado
+    y_top = int(max(0, sh_mid[1] - 0.06 * torso_len))
+    y_bot = int(min(h, hip_mid[1] + 0.25 * torso_len))
+    hw_sh = 0.50 * sh_w
+    hw_hip = max(0.85 * np.linalg.norm(p[LHIP] - p[RHIP]) + 0.10 * sh_w, 0.42 * sh_w)
+    rows = np.arange(y_top, y_bot)
+    A = np.zeros(len(rows), np.float32)
+    Cx = np.zeros(len(rows), np.float32)
+    for i, y in enumerate(rows):
+        t = np.clip((y - sh_mid[1]) / torso_len, 0, 1)
+        xc = sh_mid[0] + (hip_mid[0] - sh_mid[0]) * t
+        # cintura más angosta entre pecho y cadera
+        exp_hw = hw_sh + (hw_hip - hw_sh) * t - 0.10 * sh_w * np.sin(np.pi * np.clip(t / 0.9, 0, 1)) ** 2
+        row = mask[y]
+        xi = int(np.clip(xc, 0, w - 1))
+        a, c = exp_hw, xc
+        if row[xi]:
+            l = xi
+            while l > 0 and row[l - 1]:
+                l -= 1
+            r_ = xi
+            while r_ < w - 1 and row[r_ + 1]:
+                r_ += 1
+            run_hw = (r_ - l) / 2
+            if run_hw < exp_hw:                 # la silueta es más angosta: respetarla
+                a, c = run_hw, (l + r_) / 2
+        A[i], Cx[i] = a, c
+    if len(rows) > 3:
+        sig = max(2.0, 0.06 * torso_len)
+        A = cv2.GaussianBlur(A.reshape(-1, 1), (1, 0), sigmaX=0.1, sigmaY=sig).ravel()
+        Cx = cv2.GaussianBlur(Cx.reshape(-1, 1), (1, 0), sigmaX=0.1, sigmaY=sig).ravel()
+    zt = np.zeros((h, w), np.float32)
+    if len(rows):
+        tt = np.clip((rows - sh_mid[1]) / torso_len, 0, 1)
+        ratio = (0.58 + 0.07 * tt)[:, None]            # más plano en el pecho, más profundo en la cadera
+        u = (X[rows] - Cx[:, None]) / np.maximum(A[:, None], 1)
+        zt[rows] = ratio * A[:, None] * np.sqrt(np.clip(1 - u * u, 0, 1))
+        top = np.clip((rows - y_top) / (0.14 * torso_len), 0, 1)          # hombros redondeados
+        bot = np.clip((y_bot - rows) / (0.14 * torso_len), 0, 1)          # se funde con los muslos
+        zt[rows] *= (np.sqrt(top) * np.sqrt(bot))[:, None]
+    layers_f.append(zt)
+
+    # espalda: curva lumbar (menos en la cintura) + volumen de cadera/glúteos
+    zb = zt.copy()
+    waist_y = sh_mid[1] + 0.70 * torso_len
+    zb *= 1 - 0.10 * back_curve * np.exp(-((Y - waist_y) / (0.12 * torso_len)) ** 2)
+    glute_y = hip_mid[1] + 0.14 * torso_len
+    for hp in (p[LHIP], p[RHIP]):
+        gx = hp[0] + (hp[0] - hip_mid[0]) * 0.15
+        g = np.exp(-(((X - gx) / (0.22 * sh_w)) ** 2 + ((Y - glute_y) / (0.13 * torso_len)) ** 2))
+        zb += 0.13 * back_curve * sh_w * g * (zt > 0)
+    layers_b.append(zb)
+
+    # --- cabeza y cuello
+    head_r = 0.36 * sh_w
+    head_c = p[NOSE] + np.array([0, -0.10 * sh_w], np.float32)
+    zh = 0.95 * np.sqrt(np.maximum(head_r ** 2 - ((X - head_c[0]) ** 2 + (Y - head_c[1]) ** 2), 0))
+    neck_r = 0.17 * sh_w
+    zn = np.sqrt(np.maximum(neck_r ** 2 - _seg_dist(X, Y, head_c, sh_mid) ** 2, 0))
+    for L in (layers_f, layers_b):
+        L += [zh, zn]
+
+    # --- resto (pelo, ropa suelta): inflado suave y bajo
+    zi = (cv2.GaussianBlur(dt, (0, 0), 3) ** 0.62)
+    zi = zi / max(zi.max(), 1e-6) * 0.12 * sh_w
+    layers_f.append(zi)
+    layers_b.append(zi)
+
+    k = 6.0 / max(sh_w * 0.05, 1)
+    edge = np.clip(dt / 3.0, 0, 1) ** 0.5
+    out = []
+    for L in (layers_f, layers_b):
+        z = _softmax(np.stack(L), k) - np.log(len(L)) / k
+        z = np.maximum(z, 0) * edge * (mask > 0)
+        out.append(cv2.GaussianBlur(z.astype(np.float32), (0, 0), 1.5))
+    return out[0], out[1]
