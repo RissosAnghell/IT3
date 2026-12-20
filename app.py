@@ -85,7 +85,11 @@ def run_hunyuan(space: str, token: str | None, image_path: str | None, mv_paths:
                 textured: bool, steps: int, seed: int, octree: int, rembg: bool) -> str:
     from gradio_client import Client, handle_file
 
-    client = Client(space, hf_token=token or None, verbose=False)
+    # gradio_client >= 1.0 usa "token"; versiones antiguas usaban "hf_token"
+    import inspect
+    params = inspect.signature(Client.__init__).parameters
+    token_kw = "token" if "token" in params else "hf_token"
+    client = Client(space, **{token_kw: token or None}, verbose=False)
     api = client.view_api(return_format="dict", print_info=False)
     endpoints = api.get("named_endpoints", {})
 
