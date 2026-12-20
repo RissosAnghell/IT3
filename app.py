@@ -14,6 +14,7 @@ import base64
 import io
 import os
 import tempfile
+import time
 
 import cv2
 import numpy as np
@@ -82,7 +83,7 @@ def show_model(glb: bytes, height: int = 560):
 
 # ---------------------------------------------------------------- motor IA (Hunyuan3D en Hugging Face)
 def run_hunyuan(space: str, token: str | None, image_path: str | None, mv_paths: dict,
-                textured: bool, steps: int, seed: int, octree: int, rembg: bool):
+                textured: bool, steps: int, seed: int, octree: int, rembg: bool, log=print):
     """Devuelve (ruta_del_modelo, tiene_textura)."""
     from gradio_client import Client, handle_file
 
@@ -90,7 +91,21 @@ def run_hunyuan(space: str, token: str | None, image_path: str | None, mv_paths:
     import inspect
     params = inspect.signature(Client.__init__).parameters
     token_kw = "token" if "token" in params else "hf_token"
-    client = Client(space, **{token_kw: token or None}, verbose=False)
+    extra = {}
+    if "httpx_kwargs" in params:                      # el Space puede tardar en despertar: más paciencia
+        extra["httpx_kwargs"] = {"timeout": 300}
+    client = None
+    for attempt in range(3):
+        try:
+            client = Client(space, **{token_kw: token or None}, verbose=False, **extra)
+            break
+        except Exception as e:
+            if attempt == 2:
+                raise RuntimeError(f"No pude conectar al Space después de 3 intentos ({e}). "
+                                   "Puede estar despertando: espera 1–2 minutos y vuelve a intentar.")
+            log(f"El Space está despertando… reintento {attempt + 2}/3")
+            time.sleep(20)
+    log("Conectado. Enviando la foto…")
     api = client.view_api(return_format="dict", print_info=False)
     endpoints = api.get("named_endpoints", {})
 
@@ -124,7 +139,28 @@ def run_hunyuan(space: str, token: str | None, image_path: str | None, mv_paths:
             elif p.get("parameter_has_default"):
                 kwargs[name] = p.get("parameter_default")
         try:
-            result = client.predict(**kwargs, api_name=api_name)
+            job = client.submit(**kwargs, api_name=api_name)
+            t0, last = time.time(), ""
+            while not job.done():
+                if time.time() - t0 > 900:
+                    job.cancel()
+                    raise TimeoutError("Pasaron 15 minutos sin respuesta del Space.")
+                try:
+                    stt = job.status()
+                    code = getattr(stt.code, "name", str(stt.code))
+                    rank, size = getattr(stt, "rank", None), getattr(stt, "queue_size", None)
+                    queue = f"En fila… posición {rank if rank is not None else '?'}" + (f" de {size}" if size else "")
+                    msg = {"IN_QUEUE": queue, "JOINING_QUEUE": "Entrando a la fila…",
+                           "QUEUE_FULL": "La fila del Space está llena, reintentando…",
+                           "PROCESSING": "Generando el modelo 3D…", "PROGRESS": "Generando el modelo 3D…",
+                           "STARTING": "Iniciando…"}.get(code, "")
+                except Exception:
+                    msg = ""
+                if msg and msg != last:
+                    log(msg)
+                    last = msg
+                time.sleep(2)
+            result = job.result()
         except Exception as e:  # p. ej. el Space tiene la textura desactivada (texgen_worker)
             last_error = e
             continue
@@ -353,7 +389,7 @@ if st.button("✨ Generar 3D", type="primary", disabled=not ready, use_container
                 mv_paths = {k: save_temp(v) for k, v in images.items() if k.startswith("mv_")}
                 img_path = save_temp(images["image"]) if "image" in images else None
                 path, has_tex = run_hunyuan(space, token, img_path, mv_paths, textured, steps,
-                                            int(seed), octree, rembg_remote)
+                                            int(seed), octree, rembg_remote, log=st.write)
                 glb = to_glb_bytes(path)
                 if has_tex:
                     st.session_state.glb = glb
