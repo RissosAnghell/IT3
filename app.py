@@ -207,10 +207,21 @@ def bbox(m):
     return xs.min(), ys.min(), xs.max() + 1, ys.max() + 1
 
 
-def inflate_local(front: Image.Image, back: Image.Image | None, depth: float, step: int = 5) -> bytes:
+def inflate_local(front: Image.Image, back: Image.Image | None, depth: float, step: int = 5,
+                  use_body: bool = True, back_curve: float = 1.0):
+    """Devuelve (glb_bytes, se_detectó_el_cuerpo)."""
     import trimesh
 
     F, Fm = silhouette(front)
+    body_z = None
+    if use_body:
+        try:
+            from body import detect_pose, body_depth
+            P = detect_pose(F)
+            if P is not None and P[[11, 12, 23, 24], 2].min() > 0.4:   # hombros y caderas visibles
+                body_z = body_depth(Fm, P, back_curve)
+        except Exception:
+            body_z = None
     x0, y0, x1, y1 = bbox(Fm)
     pad = 8
     x0, y0 = max(0, x0 - pad), max(0, y0 - pad)
@@ -236,9 +247,15 @@ def inflate_local(front: Image.Image, back: Image.Image | None, depth: float, st
     else:
         Bt = (F[:, ::-1] * 0.55).astype(np.uint8)
 
-    dt = cv2.GaussianBlur(cv2.distanceTransform(Fm, cv2.DIST_L2, 5), (0, 0), 3)
-    z = dt ** 0.62
-    z = z / max(z.max(), 1e-6) * (depth * W * 0.5)
+    if body_z is not None:
+        # volumen por partes del cuerpo; "depth" escala el grosor (0.46 = natural)
+        zf = body_z[0][y0:y1, x0:x1] * (depth / 0.46)
+        zb = body_z[1][y0:y1, x0:x1] * (depth / 0.46)
+    else:
+        dt = cv2.GaussianBlur(cv2.distanceTransform(Fm, cv2.DIST_L2, 5), (0, 0), 3)
+        zf = dt ** 0.62
+        zf = zf / max(zf.max(), 1e-6) * (depth * W * 0.5)
+        zb = zf
 
     atlas = Image.fromarray(np.concatenate([F, Bt], 1))
     gy, gx = np.meshgrid(np.arange(0, H, step), np.arange(0, W, step), indexing="ij")
@@ -250,7 +267,8 @@ def inflate_local(front: Image.Image, back: Image.Image | None, depth: float, st
 
     X = (gx[keep] - W / 2) / H
     Y = (H - gy[keep]) / H
-    Z = z[gy, gx][keep] / H
+    Zf = zf[gy, gx][keep] / H
+    Zb = zb[gy, gx][keep] / H
     u, v = gx[keep] / W, 1 - gy[keep] / H
 
     a, b = idx[:-1, :-1], idx[:-1, 1:]
@@ -259,14 +277,14 @@ def inflate_local(front: Image.Image, back: Image.Image | None, depth: float, st
     ok = (a >= 0) & (b >= 0) & (c >= 0) & (d >= 0) & any_in
     faces = np.concatenate([np.stack([a[ok], c[ok], b[ok]], 1), np.stack([b[ok], c[ok], d[ok]], 1)])
 
-    V = np.concatenate([np.stack([X, Y, Z], 1), np.stack([X, Y, -Z], 1)])
+    V = np.concatenate([np.stack([X, Y, Zf], 1), np.stack([X, Y, -Zb], 1)])
     UV = np.concatenate([np.stack([u * 0.5, v], 1), np.stack([0.5 + u * 0.5, v], 1)])
     Fc = np.concatenate([faces, faces[:, ::-1] + N])
 
     mat = trimesh.visual.material.PBRMaterial(baseColorTexture=atlas, metallicFactor=0.0,
                                               roughnessFactor=0.85, doubleSided=True)
     mesh = trimesh.Trimesh(V, Fc, visual=trimesh.visual.TextureVisuals(uv=UV, material=mat), process=False)
-    return mesh.export(file_type="glb")
+    return mesh.export(file_type="glb"), body_z is not None
 
 
 # ---------------------------------------------------------------- interfaz
@@ -291,7 +309,12 @@ with st.sidebar:
         seed = st.number_input("Semilla", 0, 10_000_000, 1234)
         rembg_remote = st.checkbox("Quitar fondo en el Space", value=True)
     else:
-        depth = st.slider("Grosor del cuerpo", 0.15, 0.8, 0.46, 0.01)
+        use_body = st.toggle("Detectar cuerpo (brazos, piernas, torso, cabeza)", value=True,
+                             help="Usa MediaPipe para reconocer la pose y darle volumen a cada parte.")
+        depth = st.slider("Grosor del cuerpo", 0.2, 0.8, 0.46, 0.01)
+        back_curve = st.slider("Curva de espalda y cadera", 0.0, 2.0, 1.0, 0.1, disabled=not use_body)
+        step = st.select_slider("Detalle de la malla", [8, 6, 5, 4, 3], value=4,
+                                help="Más detalle = archivo más pesado.")
         rembg_local = st.checkbox("Quitar fondo con rembg (si está instalado)", value=False)
 
 multiview = engine.startswith("Hunyuan3D-2mv")
@@ -350,7 +373,10 @@ if st.button("✨ Generar 3D", type="primary", disabled=not ready, use_container
                 if rembg_local:
                     front = remove_bg(front)
                     back = remove_bg(back) if back is not None else None
-                st.session_state.glb = inflate_local(front, back, depth)
+                st.session_state.glb, found = inflate_local(front, back, depth, step, use_body, back_curve)
+                if use_body and not found:
+                    st.warning("No reconocí la pose (hombros y caderas deben verse de frente). "
+                               "Usé el inflado simple.")
     except Exception as e:
         st.error(f"No se pudo generar: {e}")
         if SPACES[engine]:
